@@ -977,7 +977,7 @@ impl EventProcessor {
         if let Some(ic) =
             wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
         {
-            let written = wt.xconn.lookup_utf8(ic, xev);
+            let written = committed_text(wt.xconn.lookup_utf8(ic, xev));
             if !written.is_empty() {
                 let event = Event::WindowEvent {
                     window_id,
@@ -1865,6 +1865,18 @@ fn is_first_touch(first: &mut Option<u64>, num: &mut u32, id: u64, phase: TouchP
     *first == Some(id)
 }
 
+/// The text a key press commits during a composition. Xutf8LookupString
+/// returns a control character for keys such as Escape or Backspace, which
+/// the input method passed on without consuming; GTK's XIM module never
+/// commits one either.
+fn committed_text(written: String) -> String {
+    if written.chars().any(char::is_control) {
+        written.chars().filter(|c| !c.is_control()).collect()
+    } else {
+        written
+    }
+}
+
 /// The window event of an IME event, if any; `is_composing` follows the preedit.
 fn ime_window_event(is_composing: &mut bool, event: ImeEvent) -> Option<WindowEvent> {
     let event = match event {
@@ -1899,6 +1911,15 @@ mod ime_tests {
 
     fn preedit(text: &str) -> Option<WindowEvent> {
         Some(WindowEvent::Ime(Ime::Preedit(text.to_owned(), Some((text.len(), text.len())))))
+    }
+
+    #[test]
+    fn a_key_press_during_a_composition_commits_no_control_character() {
+        assert_eq!(committed_text("\u{1b}".to_owned()), "");
+        assert_eq!(committed_text("\u{8}".to_owned()), "");
+        assert_eq!(committed_text("\r".to_owned()), "");
+        assert_eq!(committed_text("日本".to_owned()), "日本");
+        assert_eq!(committed_text("a\u{7f}".to_owned()), "a");
     }
 
     #[test]

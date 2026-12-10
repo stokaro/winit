@@ -103,25 +103,8 @@ impl EventProcessor {
         // Drain IME events.
         while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
             let window_id = mkwid(window as xproto::Window);
-            let event = match event {
-                ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
-                ImeEvent::Start => {
-                    self.is_composing = true;
-                    WindowEvent::Ime(Ime::Preedit("".to_owned(), None))
-                },
-                ImeEvent::Update(text, position) if self.is_composing => {
-                    WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
-                },
-                ImeEvent::End => {
-                    self.is_composing = false;
-                    // Issue empty preedit on `Done`.
-                    WindowEvent::Ime(Ime::Preedit(String::new(), None))
-                },
-                ImeEvent::Disabled => {
-                    self.is_composing = false;
-                    WindowEvent::Ime(Ime::Disabled)
-                },
-                _ => continue,
+            let Some(event) = ime_window_event(&mut self.is_composing, event) else {
+                continue;
             };
 
             callback(&self.target, Event::WindowEvent { window_id, event });
@@ -1880,4 +1863,56 @@ fn is_first_touch(first: &mut Option<u64>, num: &mut u32, id: u64, phase: TouchP
     }
 
     *first == Some(id)
+}
+
+/// The window event of an IME event, if any; `is_composing` follows the preedit.
+fn ime_window_event(is_composing: &mut bool, event: ImeEvent) -> Option<WindowEvent> {
+    let event = match event {
+        ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
+        ImeEvent::Start => {
+            *is_composing = true;
+            WindowEvent::Ime(Ime::Preedit("".to_owned(), None))
+        },
+        // IBus over XIM draws the next preedit after a commit without a new preedit start, and
+        // can clear one with an empty draw and no done.
+        ImeEvent::Update(text, position) if *is_composing || !text.is_empty() => {
+            *is_composing = !text.is_empty();
+            WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
+        },
+        ImeEvent::End => {
+            *is_composing = false;
+            // Issue empty preedit on `Done`.
+            WindowEvent::Ime(Ime::Preedit(String::new(), None))
+        },
+        ImeEvent::Disabled => {
+            *is_composing = false;
+            WindowEvent::Ime(Ime::Disabled)
+        },
+        _ => return None,
+    };
+    Some(event)
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+
+    fn preedit(text: &str) -> Option<WindowEvent> {
+        Some(WindowEvent::Ime(Ime::Preedit(text.to_owned(), Some((text.len(), text.len())))))
+    }
+
+    #[test]
+    fn preedit_after_a_commit_starts_composing_again() {
+        let update = |text: &str| ImeEvent::Update(text.to_owned(), text.len());
+        let mut composing = false;
+        assert!(ime_window_event(&mut composing, ImeEvent::Start).is_some());
+        assert_eq!(ime_window_event(&mut composing, update("に")), preedit("に"));
+        // A commit through the key event path ends the composition.
+        composing = false;
+        assert_eq!(ime_window_event(&mut composing, update("か")), preedit("か"));
+        assert!(composing);
+        assert_eq!(ime_window_event(&mut composing, update("")), preedit(""));
+        assert!(!composing);
+        assert_eq!(ime_window_event(&mut composing, update("")), None);
+    }
 }

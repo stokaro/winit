@@ -78,6 +78,15 @@ impl XConnection {
         (keysym, status, count)
     }
 
+    /// Reset the input context, which ends its composition, and drop the
+    /// preedit text the input method returns.
+    pub fn reset_ic(&self, ic: ffi::XIC) {
+        let text = unsafe { (self.xlib.Xutf8ResetIC)(ic) };
+        if !text.is_null() {
+            unsafe { (self.xlib.XFree)(text.cast()) };
+        }
+    }
+
     pub fn lookup_utf8(&self, ic: ffi::XIC, key_event: &mut ffi::XKeyEvent) -> String {
         // `assume_init` is safe here because the array consists of `MaybeUninit` values,
         // which do not require initialization.

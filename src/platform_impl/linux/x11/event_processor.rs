@@ -977,7 +977,21 @@ impl EventProcessor {
         if let Some(ic) =
             wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
         {
-            let written = committed_text(wt.xconn.lookup_utf8(ic, xev));
+            let written = wt.xconn.lookup_utf8(ic, xev);
+            if self.is_composing && written == "\u{1b}" {
+                // An input method that returns Escape unhandled during a
+                // composition leaves the reset to the client, as GTK's text
+                // widgets do on Escape. The reset ends the preedit.
+                wt.xconn.reset_ic(ic);
+                self.is_composing = false;
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                };
+                callback(&self.target, event);
+                return;
+            }
+            let written = committed_text(written);
             if !written.is_empty() {
                 let event = Event::WindowEvent {
                     window_id,

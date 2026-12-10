@@ -1881,11 +1881,12 @@ fn is_first_touch(first: &mut Option<u64>, num: &mut u32, id: u64, phase: TouchP
 
 /// The text a key press commits during a composition. Xutf8LookupString
 /// returns a control character for keys such as Escape or Backspace, which
-/// the input method passed on without consuming; GTK's XIM module never
-/// commits one either.
+/// the input method passed on without consuming. GTK's XIM module does not
+/// commit text that starts with one either. A line break inside a longer
+/// commit of the input method stays.
 fn committed_text(written: String) -> String {
-    if written.chars().any(char::is_control) {
-        written.chars().filter(|c| !c.is_control()).collect()
+    if written.starts_with(char::is_control) {
+        String::new()
     } else {
         written
     }
@@ -1933,7 +1934,8 @@ mod ime_tests {
         assert_eq!(committed_text("\u{8}".to_owned()), "");
         assert_eq!(committed_text("\r".to_owned()), "");
         assert_eq!(committed_text("日本".to_owned()), "日本");
-        assert_eq!(committed_text("a\u{7f}".to_owned()), "a");
+        assert_eq!(committed_text("\u{7f}".to_owned()), "");
+        assert_eq!(committed_text("日本\n語".to_owned()), "日本\n語");
     }
 
     #[test]

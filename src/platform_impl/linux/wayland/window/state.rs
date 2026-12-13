@@ -33,6 +33,7 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
+use crate::platform::wayland::WaylandDragOrigin;
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
@@ -68,6 +69,9 @@ pub struct WindowState {
 
     /// The pointers observed on the window.
     pub pointers: Vec<Weak<ThemedPointer<WinitPointerData>>>,
+
+    /// The unclaimed press that can start a data-device drag on the main surface.
+    drag_press: Option<(WlSeat, u32)>,
 
     selected_cursor: SelectedCursor,
 
@@ -206,6 +210,7 @@ impl WindowState {
             resize_increments: None,
             pointer_constraints,
             pointers: Default::default(),
+            drag_press: None,
             queue_handle: queue_handle.clone(),
             resizable: true,
             scale_factor: 1.,
@@ -606,6 +611,30 @@ impl WindowState {
             .as_ref()
             .map(|frame| frame.add_borders(self.size.width, self.size.height).into())
             .unwrap_or(self.size)
+    }
+
+    pub fn drag_button_pressed(&mut self, seat: &WlSeat, serial: u32) {
+        self.drag_press = Some((seat.clone(), serial));
+    }
+
+    pub fn clear_drag_press(&mut self, seat: &WlSeat) {
+        if self.drag_press.as_ref().is_some_and(|(owner, _)| owner == seat) {
+            self.drag_press = None;
+        }
+    }
+
+    pub fn claim_drag_origin(&mut self) -> Option<WaylandDragOrigin> {
+        let (seat, serial) = self.drag_press.take()?;
+        let surface = self.window.wl_surface();
+        if !seat.is_alive() || !surface.is_alive() {
+            return None;
+        }
+        Some(WaylandDragOrigin {
+            connection: self.connection.clone(),
+            seat,
+            surface: surface.clone(),
+            serial,
+        })
     }
 
     /// Register pointer on the top-level.

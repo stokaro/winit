@@ -17,6 +17,11 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+#[cfg(wayland_platform)]
+use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
+#[cfg(wayland_platform)]
+use wayland_client::Connection;
+
 use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
@@ -75,12 +80,35 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
     }
 }
 
+/// The Wayland objects and compositor serial required to start a data-device drag.
+///
+/// Use this on the event-loop thread for the originating button gesture. The data device
+/// must refer to the same seat and connection. The compositor can reject the request
+/// after the implicit pointer grab has ended.
+#[cfg(wayland_platform)]
+pub struct WaylandDragOrigin {
+    /// The connection associated with the seat and the origin surface.
+    pub connection: Connection,
+    /// The seat that delivered the primary button press.
+    pub seat: WlSeat,
+    /// The client-area surface that received the press.
+    pub surface: WlSurface,
+    /// The compositor's serial for the primary button press.
+    pub serial: u32,
+}
+
 /// Additional methods on [`Window`] that are specific to Wayland.
 ///
 /// [`Window`]: crate::window::Window
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    /// Claim the active primary-button press for an outbound Wayland data-device drag.
+    ///
+    /// A press can be claimed once. A release or loss of pointer focus invalidates it.
+    #[cfg(wayland_platform)]
+    fn claim_drag_origin(&self) -> Option<WaylandDragOrigin>;
 }
 
 impl WindowExtWayland for Window {
@@ -92,6 +120,15 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+        }
+    }
+
+    #[cfg(wayland_platform)]
+    fn claim_drag_origin(&self) -> Option<WaylandDragOrigin> {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => None,
+            crate::platform_impl::Window::Wayland(window) => window.claim_drag_origin(),
         }
     }
 }

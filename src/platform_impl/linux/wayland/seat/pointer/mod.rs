@@ -139,6 +139,7 @@ impl PointerHandler for WinitState {
                     );
                 },
                 PointerEventKind::Leave { .. } => {
+                    window.clear_drag_press(seat);
                     window.pointer_left(Arc::downgrade(themed_pointer));
 
                     // Remove the active surface.
@@ -164,6 +165,12 @@ impl PointerHandler for WinitState {
                     } else {
                         ElementState::Released
                     };
+                    if button == MouseButton::Left {
+                        match state {
+                            ElementState::Pressed => window.drag_button_pressed(seat, serial),
+                            ElementState::Released => window.clear_drag_press(seat),
+                        }
+                    }
                     self.events_sink.push_window_event(
                         WindowEvent::MouseInput { device_id, state, button },
                         window_id,

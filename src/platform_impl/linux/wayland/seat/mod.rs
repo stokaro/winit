@@ -12,7 +12,6 @@ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 
-use sctk::data_device_manager::data_device::DataDevice;
 use sctk::seat::pointer::{ThemeSpec, ThemedPointer};
 use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
@@ -58,9 +57,6 @@ pub struct WinitSeatState {
 
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
-
-    /// The data device of the seat, for files dragged onto a window.
-    pub data_device: Option<DataDevice>,
 }
 
 impl WinitSeatState {
@@ -206,15 +202,10 @@ impl SeatHandler for WinitState {
     fn new_seat(
         &mut self,
         _connection: &Connection,
-        queue_handle: &QueueHandle<Self>,
+        _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        let mut seat_state = WinitSeatState::new();
-        seat_state.data_device = self
-            .data_device_manager
-            .as_ref()
-            .map(|manager| manager.get_data_device(queue_handle, &seat));
-        self.seats.insert(seat.id(), seat_state);
+        self.seats.insert(seat.id(), WinitSeatState::new());
     }
 
     fn remove_seat(

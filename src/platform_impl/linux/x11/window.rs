@@ -1753,6 +1753,16 @@ impl UnownedWindow {
     #[inline]
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
+    pub fn finish_startup_notification(
+        &self,
+        token: crate::window::ActivationToken,
+    ) -> Result<(), ExternalError> {
+        self.xconn
+            .remove_activation_token(self.xwindow, &token.into_raw())
+            .and_then(|_| self.xconn.flush_requests().map_err(X11Error::from))
+            .map_err(|error| ExternalError::Os(os_error!(OsError::XError(error.into()))))
+    }
+
     #[inline]
     pub fn focus_window(&self) {
         let atoms = self.xconn.atoms();

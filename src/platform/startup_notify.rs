@@ -23,7 +23,7 @@
 
 use std::env;
 
-use crate::error::NotSupportedError;
+use crate::error::{ExternalError, NotSupportedError};
 use crate::event_loop::{ActiveEventLoop, AsyncRequestSerial};
 use crate::window::{ActivationToken, Window, WindowAttributes};
 
@@ -45,6 +45,12 @@ pub trait WindowExtStartupNotify {
     ///
     /// The token will be delivered inside
     fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError>;
+
+    /// Apply a launch token to this existing window.
+    ///
+    /// On Wayland this requests activation of the window's surface. On X11
+    /// it completes the launcher's startup notification for the window.
+    fn apply_activation_token(&self, token: ActivationToken) -> Result<(), ExternalError>;
 }
 
 pub trait WindowAttributesExtStartupNotify {
@@ -71,6 +77,17 @@ impl EventLoopExtStartupNotify for ActiveEventLoop {
 impl WindowExtStartupNotify for Window {
     fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
         self.window.request_activation_token()
+    }
+
+    fn apply_activation_token(&self, token: ActivationToken) -> Result<(), ExternalError> {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(window) => window.finish_startup_notification(token),
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => {
+                window.activate_with_token(token).map_err(ExternalError::NotSupported)
+            },
+        }
     }
 }
 

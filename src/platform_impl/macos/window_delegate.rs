@@ -22,7 +22,7 @@ use objc2_foundation::{
     ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary, NSKeyValueChangeKey,
     NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject,
     NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString,
+    NSRect, NSSize, NSString, NSUInteger,
 };
 use tracing::{trace, warn};
 
@@ -32,7 +32,7 @@ use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
 use super::window::WinitWindow;
-use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
+use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId, DEVICE_ID};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{InnerSizeWriter, WindowEvent};
@@ -383,8 +383,18 @@ declare_class!(
                 let path = PathBuf::from(file.to_string());
                 self.queue_event(WindowEvent::HoveredFile(path));
             });
+            self.queue_drag_position(sender);
 
             true
+        }
+
+        /// Invoked while the dragged image moves within the destination.
+        #[method(draggingUpdated:)]
+        fn dragging_updated(&self, sender: &NSObject) -> NSUInteger {
+            trace_scope!("draggingUpdated:");
+            self.queue_drag_position(sender);
+            // `NSDragOperationCopy`, as the `true` of `draggingEntered:` asks.
+            1
         }
 
         /// Invoked when the image is released
@@ -427,6 +437,8 @@ declare_class!(
         fn dragging_exited(&self, _sender: Option<&NSObject>) {
             trace_scope!("draggingExited:");
             self.queue_event(WindowEvent::HoveredFileCancelled);
+            // The drag reported the pointer inside the view; it is gone now.
+            self.queue_event(WindowEvent::CursorLeft { device_id: DEVICE_ID });
         }
     }
 
@@ -798,6 +810,20 @@ impl WindowDelegate {
         }
 
         Ok(delegate)
+    }
+
+    /// Report where a file drag is as cursor movement. AppKit sends no
+    /// mouse events to the destination during a drag, so without this the
+    /// application cannot tell which part of the window is under the files.
+    fn queue_drag_position(&self, sender: &NSObject) {
+        let window_point: NSPoint = unsafe { objc2::msg_send![sender, draggingLocation] };
+        let view = self.view();
+        let view_point = view.convertPoint_fromView(window_point, None);
+        let position = LogicalPosition::new(view_point.x, view_point.y);
+        self.queue_event(WindowEvent::CursorMoved {
+            device_id: DEVICE_ID,
+            position: position.to_physical(self.scale_factor()),
+        });
     }
 
     #[track_caller]

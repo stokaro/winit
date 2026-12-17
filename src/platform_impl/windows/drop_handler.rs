@@ -5,7 +5,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::core::{IUnknown, GUID, HRESULT};
-use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINTL, S_OK};
+use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINT, POINTL, S_OK};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
@@ -15,8 +16,9 @@ use tracing::debug;
 use crate::platform_impl::platform::definitions::{
     IDataObjectVtbl, IDropTarget, IDropTargetVtbl, IUnknownVtbl,
 };
-use crate::platform_impl::platform::WindowId;
+use crate::platform_impl::platform::{WindowId, DEVICE_ID};
 
+use crate::dpi::PhysicalPosition;
 use crate::event::Event;
 use crate::window::WindowId as RootWindowId;
 
@@ -80,7 +82,7 @@ impl FileDropHandler {
         this: *mut IDropTarget,
         pDataObj: *const IDataObject,
         _grfKeyState: u32,
-        _pt: *const POINTL,
+        pt: *const POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         use crate::event::WindowEvent::HoveredFile;
@@ -96,6 +98,9 @@ impl FileDropHandler {
         drop_handler.hovered_is_valid = hdrop.is_some();
         drop_handler.cursor_effect =
             if drop_handler.hovered_is_valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        if drop_handler.hovered_is_valid {
+            unsafe { drop_handler.send_drag_position(pt) };
+        }
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
         }
@@ -106,10 +111,13 @@ impl FileDropHandler {
     pub unsafe extern "system" fn DragOver(
         this: *mut IDropTarget,
         _grfKeyState: u32,
-        _pt: *const POINTL,
+        pt: *const POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         let drop_handler = unsafe { Self::from_interface(this) };
+        if drop_handler.hovered_is_valid {
+            unsafe { drop_handler.send_drag_position(pt) };
+        }
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
         }
@@ -118,12 +126,17 @@ impl FileDropHandler {
     }
 
     pub unsafe extern "system" fn DragLeave(this: *mut IDropTarget) -> HRESULT {
-        use crate::event::WindowEvent::HoveredFileCancelled;
+        use crate::event::WindowEvent::{CursorLeft, HoveredFileCancelled};
         let drop_handler = unsafe { Self::from_interface(this) };
         if drop_handler.hovered_is_valid {
             drop_handler.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(drop_handler.window)),
                 event: HoveredFileCancelled,
+            });
+            // The drag reported the pointer inside the window; it is gone now.
+            drop_handler.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(drop_handler.window)),
+                event: CursorLeft { device_id: DEVICE_ID },
             });
         }
 
@@ -211,6 +224,28 @@ impl FileDropHandler {
 }
 
 impl FileDropHandlerData {
+    /// Report where a file drag is as cursor movement. Windows sends no
+    /// mouse messages to the target during an OLE drag, so without this the
+    /// application cannot tell which part of the window is under the files.
+    unsafe fn send_drag_position(&self, pt: *const POINTL) {
+        use crate::event::WindowEvent::CursorMoved;
+        if pt.is_null() {
+            return;
+        }
+        let screen = unsafe { *pt };
+        let mut point = POINT { x: screen.x, y: screen.y };
+        if unsafe { ScreenToClient(self.window, &mut point) } == false.into() {
+            return;
+        }
+        self.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(self.window)),
+            event: CursorMoved {
+                device_id: DEVICE_ID,
+                position: PhysicalPosition::new(point.x as f64, point.y as f64),
+            },
+        });
+    }
+
     fn send_event(&self, event: Event<()>) {
         (self.send_event)(event);
     }

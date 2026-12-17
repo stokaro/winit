@@ -518,6 +518,28 @@ impl EventProcessor {
                     .send_status(window, source_window, DndState::Accepted)
                     .expect("Failed to send `XdndStatus` message.");
             }
+
+            // Report where the files are as cursor movement: the source holds
+            // the pointer during the drag, so this window gets no motion
+            // events. The root coordinates are packed as `(x << 16) | y`.
+            let packed = xev.data.get_long(2) as u32;
+            let (root_x, root_y) = ((packed >> 16) as i16, (packed & 0xffff) as i16);
+            if let Some(reply) = wt
+                .xconn
+                .xcb_connection()
+                .translate_coordinates(wt.root, window, root_x, root_y)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            {
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::CursorMoved {
+                        device_id: mkdid(util::VIRTUAL_CORE_POINTER),
+                        position: PhysicalPosition::new(reply.dst_x as f64, reply.dst_y as f64),
+                    },
+                };
+                callback(&self.target, event);
+            }
             return;
         }
 
@@ -553,6 +575,12 @@ impl EventProcessor {
         if xev.message_type == atoms[XdndLeave] as c_ulong {
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
+            callback(&self.target, event);
+            // The drag reported the pointer inside the window; it is gone now.
+            let event = Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CursorLeft { device_id: mkdid(util::VIRTUAL_CORE_POINTER) },
+            };
             callback(&self.target, event);
         }
     }

@@ -82,7 +82,7 @@ impl FileDropHandler {
         this: *mut IDropTarget,
         pDataObj: *const IDataObject,
         _grfKeyState: u32,
-        pt: *const POINTL,
+        pt: POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         use crate::event::WindowEvent::HoveredFile;
@@ -99,7 +99,7 @@ impl FileDropHandler {
         drop_handler.cursor_effect =
             if drop_handler.hovered_is_valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
         if drop_handler.hovered_is_valid {
-            unsafe { drop_handler.send_drag_position(pt) };
+            drop_handler.send_drag_position(pt);
         }
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
@@ -111,12 +111,12 @@ impl FileDropHandler {
     pub unsafe extern "system" fn DragOver(
         this: *mut IDropTarget,
         _grfKeyState: u32,
-        pt: *const POINTL,
+        pt: POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         let drop_handler = unsafe { Self::from_interface(this) };
         if drop_handler.hovered_is_valid {
-            unsafe { drop_handler.send_drag_position(pt) };
+            drop_handler.send_drag_position(pt);
         }
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
@@ -147,7 +147,7 @@ impl FileDropHandler {
         this: *mut IDropTarget,
         pDataObj: *const IDataObject,
         _grfKeyState: u32,
-        _pt: *const POINTL,
+        _pt: POINTL,
         _pdwEffect: *mut u32,
     ) -> HRESULT {
         use crate::event::WindowEvent::DroppedFile;
@@ -227,13 +227,9 @@ impl FileDropHandlerData {
     /// Report where a file drag is as cursor movement. Windows sends no
     /// mouse messages to the target during an OLE drag, so without this the
     /// application cannot tell which part of the window is under the files.
-    unsafe fn send_drag_position(&self, pt: *const POINTL) {
+    fn send_drag_position(&self, pt: POINTL) {
         use crate::event::WindowEvent::CursorMoved;
-        if pt.is_null() {
-            return;
-        }
-        let screen = unsafe { *pt };
-        let mut point = POINT { x: screen.x, y: screen.y };
+        let mut point = POINT { x: pt.x, y: pt.y };
         if unsafe { ScreenToClient(self.window, &mut point) } == false.into() {
             return;
         }

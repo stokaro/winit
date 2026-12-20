@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    MonitorFromRect, RedrawWindow, ScreenToClient, ValidateRect, MONITOR_DEFAULTTONULL,
+    RDW_INTERNALPAINT, SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -73,7 +73,7 @@ use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, E
 use crate::keyboard::ModifiersState;
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::dark_mode::try_theme;
-use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
+use crate::platform_impl::platform::dpi::{self, become_dpi_aware, dpi_to_scale_factor};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
 use crate::platform_impl::platform::icon::WinCursor;
 use crate::platform_impl::platform::ime::ImeContext;
@@ -2262,7 +2262,7 @@ unsafe fn public_window_callback_inner(
             let new_scale_factor = dpi_to_scale_factor(new_dpi_x);
             let old_scale_factor: f64;
 
-            let (allow_resize, window_flags) = {
+            let allow_resize = {
                 let mut window_state = userdata.window_state_lock();
                 old_scale_factor = window_state.scale_factor;
                 window_state.scale_factor = new_scale_factor;
@@ -2272,32 +2272,21 @@ unsafe fn public_window_callback_inner(
                     return;
                 }
 
-                let allow_resize = window_state.fullscreen.is_none()
-                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED);
-
-                (allow_resize, window_state.window_flags)
+                window_state.fullscreen.is_none()
+                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED)
             };
 
-            // New size as suggested by Windows.
+            // The window's new rectangle as suggested by Windows. It is the old one scaled to the
+            // new DPI, and while the user drags the window it keeps the cursor at the same place
+            // in the title bar. Windows places it on the monitor whose DPI the window now has: a
+            // window moved anywhere else can end up mostly on the monitor it is leaving, and
+            // Windows then changes the DPI back from inside `SetWindowPos`.
+            // https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged
             let suggested_rect = unsafe { *(lparam as *const RECT) };
 
-            // The window rect provided is the window's outer size, not it's inner size. However,
-            // win32 doesn't provide an `UnadjustWindowRectEx` function to get the client rect from
-            // the outer rect, so we instead adjust the window rect to get the decoration margins
-            // and remove them from the outer size.
-            let margin_left: i32;
-            let margin_top: i32;
-            // let margin_right: i32;
-            // let margin_bottom: i32;
-            {
-                let adjusted_rect =
-                    window_flags.adjust_rect(window, suggested_rect).unwrap_or(suggested_rect);
-                margin_left = suggested_rect.left - adjusted_rect.left;
-                margin_top = suggested_rect.top - adjusted_rect.top;
-                // margin_right = adjusted_rect.right - suggested_rect.right;
-                // margin_bottom = adjusted_rect.bottom - suggested_rect.bottom;
-            }
-
+            let old_physical_outer_rect = util::WindowArea::Outer
+                .get_rect(window)
+                .expect("failed to query (old) outer window area");
             let old_physical_inner_rect = util::WindowArea::Inner
                 .get_rect(window)
                 .expect("failed to query (old) inner window area");
@@ -2308,16 +2297,22 @@ unsafe fn public_window_callback_inner(
 
             // `allow_resize` prevents us from re-applying DPI adjustment to the restored size after
             // exiting fullscreen (the restored size is already DPI adjusted).
-            let new_physical_inner_size = match allow_resize {
-                // We calculate our own size because the default suggested rect doesn't do a great
-                // job of preserving the window's logical size.
-                true => old_physical_inner_size
-                    .to_logical::<f64>(old_scale_factor)
-                    .to_physical::<u32>(new_scale_factor),
-                false => old_physical_inner_size,
+            let (proposed_outer_rect, proposed_inner_size) = if allow_resize {
+                let frame = dpi::frame_thickness(old_physical_outer_rect, old_physical_inner_rect);
+                let inner_size = dpi::inner_size_within(
+                    suggested_rect,
+                    frame,
+                    old_scale_factor,
+                    new_scale_factor,
+                );
+                (suggested_rect, inner_size)
+            } else {
+                let moved =
+                    dpi::moved_to(old_physical_outer_rect, suggested_rect.left, suggested_rect.top);
+                (moved, old_physical_inner_size)
             };
 
-            let new_inner_size = Arc::new(Mutex::new(new_physical_inner_size));
+            let new_inner_size = Arc::new(Mutex::new(proposed_inner_size));
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: ScaleFactorChanged {
@@ -2329,12 +2324,8 @@ unsafe fn public_window_callback_inner(
             let new_physical_inner_size = *new_inner_size.lock().unwrap();
             drop(new_inner_size);
 
-            let dragging_window: bool;
-
             {
                 let window_state = userdata.window_state_lock();
-                dragging_window =
-                    window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
                 // Unset maximized if we're changing the window's size.
                 if new_physical_inner_size != old_physical_inner_size {
                     WindowState::set_window_flags(window_state, window, |f| {
@@ -2343,106 +2334,9 @@ unsafe fn public_window_callback_inner(
                 }
             }
 
-            let new_outer_rect: RECT;
-            {
-                let suggested_ul =
-                    (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
-
-                let mut conservative_rect = RECT {
-                    left: suggested_ul.0,
-                    top: suggested_ul.1,
-                    right: suggested_ul.0 + new_physical_inner_size.width as i32,
-                    bottom: suggested_ul.1 + new_physical_inner_size.height as i32,
-                };
-
-                conservative_rect = window_flags
-                    .adjust_rect(window, conservative_rect)
-                    .unwrap_or(conservative_rect);
-
-                // If we're dragging the window, offset the window so that the cursor's
-                // relative horizontal position in the title bar is preserved.
-                if dragging_window {
-                    let bias = {
-                        let cursor_pos = {
-                            let mut pos = unsafe { mem::zeroed() };
-                            unsafe { GetCursorPos(&mut pos) };
-                            pos
-                        };
-                        let suggested_cursor_horizontal_ratio = (cursor_pos.x - suggested_rect.left)
-                            as f64
-                            / (suggested_rect.right - suggested_rect.left) as f64;
-
-                        (cursor_pos.x
-                            - (suggested_cursor_horizontal_ratio
-                                * (conservative_rect.right - conservative_rect.left) as f64)
-                                as i32)
-                            - conservative_rect.left
-                    };
-                    conservative_rect.left += bias;
-                    conservative_rect.right += bias;
-                }
-
-                // Check to see if the new window rect is on the monitor with the new DPI factor.
-                // If it isn't, offset the window so that it is.
-                let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
-                let conservative_rect_monitor =
-                    unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
-                    conservative_rect
-                } else {
-                    let get_monitor_rect = |monitor| {
-                        let mut monitor_info = MONITORINFO {
-                            cbSize: mem::size_of::<MONITORINFO>() as _,
-                            ..unsafe { mem::zeroed() }
-                        };
-                        unsafe { GetMonitorInfoW(monitor, &mut monitor_info) };
-                        monitor_info.rcMonitor
-                    };
-                    let wrong_monitor = conservative_rect_monitor;
-                    let wrong_monitor_rect = get_monitor_rect(wrong_monitor);
-                    let new_monitor_rect = get_monitor_rect(new_dpi_monitor);
-
-                    // The direction to nudge the window in to get the window onto the monitor with
-                    // the new DPI factor. We calculate this by seeing which monitor edges are
-                    // shared and nudging away from the wrong monitor based on those.
-                    #[allow(clippy::bool_to_int_with_if)]
-                    let delta_nudge_to_dpi_monitor = (
-                        if wrong_monitor_rect.left == new_monitor_rect.right {
-                            -1
-                        } else if wrong_monitor_rect.right == new_monitor_rect.left {
-                            1
-                        } else {
-                            0
-                        },
-                        if wrong_monitor_rect.bottom == new_monitor_rect.top {
-                            1
-                        } else if wrong_monitor_rect.top == new_monitor_rect.bottom {
-                            -1
-                        } else {
-                            0
-                        },
-                    );
-
-                    let abort_after_iterations = new_monitor_rect.right - new_monitor_rect.left
-                        + new_monitor_rect.bottom
-                        - new_monitor_rect.top;
-                    for _ in 0..abort_after_iterations {
-                        conservative_rect.left += delta_nudge_to_dpi_monitor.0;
-                        conservative_rect.right += delta_nudge_to_dpi_monitor.0;
-                        conservative_rect.top += delta_nudge_to_dpi_monitor.1;
-                        conservative_rect.bottom += delta_nudge_to_dpi_monitor.1;
-
-                        if unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) }
-                            == new_dpi_monitor
-                        {
-                            break;
-                        }
-                    }
-
-                    conservative_rect
-                };
-            }
-
+            // A size that the application chose goes into the suggested position.
+            let new_outer_rect =
+                dpi::resized(proposed_outer_rect, proposed_inner_size, new_physical_inner_size);
             unsafe {
                 SetWindowPos(
                     window,
@@ -2454,6 +2348,34 @@ unsafe fn public_window_callback_inner(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+
+            // The frame at the new DPI was only estimated. Give the window exactly the inner size
+            // that the application chose or kept; the suggested rectangle stands as it is. A DPI
+            // change from inside `SetWindowPos` has already placed the window for its own DPI.
+            let rescaled = userdata.window_state_lock().scale_factor != new_scale_factor;
+            if !rescaled && (new_physical_inner_size != proposed_inner_size || !allow_resize) {
+                if let Ok(inner_rect) = util::WindowArea::Inner.get_rect(window) {
+                    let inner_size = PhysicalSize::new(
+                        (inner_rect.right - inner_rect.left) as u32,
+                        (inner_rect.bottom - inner_rect.top) as u32,
+                    );
+                    if inner_size != new_physical_inner_size {
+                        let corrected =
+                            dpi::resized(new_outer_rect, inner_size, new_physical_inner_size);
+                        unsafe {
+                            SetWindowPos(
+                                window,
+                                0,
+                                0,
+                                0,
+                                corrected.right - corrected.left,
+                                corrected.bottom - corrected.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+                            )
+                        };
+                    }
+                }
+            }
 
             result = ProcResult::Value(0);
         },

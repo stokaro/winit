@@ -8,7 +8,7 @@ use objc2::{msg_send, msg_send_id, sel, ClassType};
 use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};
 use objc2_foundation::{
     ns_string, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSSize,
-    NSString,
+    NSString, NSUInteger,
 };
 
 use crate::cursor::{CursorImage, OnlyCursorImageSource};
@@ -64,51 +64,39 @@ pub(crate) fn default_cursor() -> Retained<NSCursor> {
     NSCursor::arrowCursor()
 }
 
-unsafe fn try_cursor_from_selector(sel: Sel) -> Option<Retained<NSCursor>> {
+/// A cursor of `NSCursor` that needs macOS 15, from its public class property.
+fn cursor_from_macos_15(sel: Sel) -> Option<Retained<NSCursor>> {
     let cls = NSCursor::class();
-    if msg_send![cls, respondsToSelector: sel] {
-        let cursor: Retained<NSCursor> = unsafe { msg_send_id![cls, performSelector: sel] };
-        Some(cursor)
-    } else {
-        tracing::warn!("cursor `{sel}` appears to be invalid");
-        None
+    unsafe {
+        let available: bool = msg_send![cls, respondsToSelector: sel];
+        available.then(|| msg_send_id![cls, performSelector: sel])
     }
 }
 
-macro_rules! def_undocumented_cursor {
-    {$(
-        $(#[$($m:meta)*])*
-        fn $name:ident();
-    )*} => {$(
-        $(#[$($m)*])*
-        #[allow(non_snake_case)]
-        fn $name() -> Retained<NSCursor> {
-            unsafe { try_cursor_from_selector(sel!($name)).unwrap_or_else(|| default_cursor()) }
+const FRAME_TOP: NSUInteger = 1 << 0;
+const FRAME_LEFT: NSUInteger = 1 << 1;
+const FRAME_BOTTOM: NSUInteger = 1 << 2;
+const FRAME_RIGHT: NSUInteger = 1 << 3;
+
+const OUTWARD: NSUInteger = 1 << 1;
+const INWARD_AND_OUTWARD: NSUInteger = 1 << 0 | OUTWARD;
+
+/// The resize cursor of a window corner. macOS 15 made these cursors public.
+/// The selectors of earlier versions are private, and the Mac App Store
+/// accepts public API only, so those versions show the arrow.
+fn corner_resize(position: NSUInteger, directions: NSUInteger) -> Retained<NSCursor> {
+    let cls = NSCursor::class();
+    unsafe {
+        let available: bool = msg_send![
+            cls,
+            respondsToSelector: sel!(frameResizeCursorFromPosition:inDirections:),
+        ];
+        if !available {
+            return default_cursor();
         }
-    )*};
+        msg_send_id![cls, frameResizeCursorFromPosition: position, inDirections: directions]
+    }
 }
-
-def_undocumented_cursor!(
-    // Undocumented cursors: https://stackoverflow.com/a/46635398/5435443
-    fn _helpCursor();
-    fn _zoomInCursor();
-    fn _zoomOutCursor();
-    fn _windowResizeNorthEastCursor();
-    fn _windowResizeNorthWestCursor();
-    fn _windowResizeSouthEastCursor();
-    fn _windowResizeSouthWestCursor();
-    fn _windowResizeNorthEastSouthWestCursor();
-    fn _windowResizeNorthWestSouthEastCursor();
-
-    // While these two are available, the former just loads a white arrow,
-    // and the latter loads an ugly deflated beachball!
-    // pub fn _moveCursor();
-    // pub fn _waitCursor();
-
-    // An even more undocumented cursor...
-    // https://bugs.eclipse.org/bugs/show_bug.cgi?id=522349
-    fn busyButClickableCursor();
-);
 
 // Note that loading `busybutclickable` with this code won't animate
 // the frames; instead you'll just get them all in a column.
@@ -206,18 +194,21 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::SResize => NSCursor::resizeDownCursor(),
         CursorIcon::EwResize | CursorIcon::ColResize => NSCursor::resizeLeftRightCursor(),
         CursorIcon::NsResize | CursorIcon::RowResize => NSCursor::resizeUpDownCursor(),
-        CursorIcon::Help => _helpCursor(),
-        CursorIcon::ZoomIn => _zoomInCursor(),
-        CursorIcon::ZoomOut => _zoomOutCursor(),
-        CursorIcon::NeResize => _windowResizeNorthEastCursor(),
-        CursorIcon::NwResize => _windowResizeNorthWestCursor(),
-        CursorIcon::SeResize => _windowResizeSouthEastCursor(),
-        CursorIcon::SwResize => _windowResizeSouthWestCursor(),
-        CursorIcon::NeswResize => _windowResizeNorthEastSouthWestCursor(),
-        CursorIcon::NwseResize => _windowResizeNorthWestSouthEastCursor(),
-        // This is the wrong semantics for `Wait`, but it's the same as
-        // what's used in Safari and Chrome.
-        CursorIcon::Wait | CursorIcon::Progress => busyButClickableCursor(),
+        CursorIcon::ZoomIn => {
+            cursor_from_macos_15(sel!(zoomInCursor)).unwrap_or_else(default_cursor)
+        },
+        CursorIcon::ZoomOut => {
+            cursor_from_macos_15(sel!(zoomOutCursor)).unwrap_or_else(default_cursor)
+        },
+        CursorIcon::NeResize => corner_resize(FRAME_TOP | FRAME_RIGHT, OUTWARD),
+        CursorIcon::NwResize => corner_resize(FRAME_TOP | FRAME_LEFT, OUTWARD),
+        CursorIcon::SeResize => corner_resize(FRAME_BOTTOM | FRAME_RIGHT, OUTWARD),
+        CursorIcon::SwResize => corner_resize(FRAME_BOTTOM | FRAME_LEFT, OUTWARD),
+        CursorIcon::NeswResize => corner_resize(FRAME_TOP | FRAME_RIGHT, INWARD_AND_OUTWARD),
+        CursorIcon::NwseResize => corner_resize(FRAME_TOP | FRAME_LEFT, INWARD_AND_OUTWARD),
+        // macOS has no public cursor for these. It shows its own when an
+        // application does not answer.
+        CursorIcon::Help | CursorIcon::Wait | CursorIcon::Progress => default_cursor(),
         CursorIcon::Move | CursorIcon::AllScroll => webkit_move(),
         CursorIcon::Cell => webkit_cell(),
         _ => default_cursor(),

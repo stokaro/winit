@@ -5,9 +5,9 @@ use std::ptr;
 
 use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
+    NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
     NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
@@ -29,7 +29,7 @@ use crate::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
     WindowEvent,
 };
-use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
+use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use crate::platform::macos::OptionAsAlt;
 
 #[derive(Debug)]
@@ -766,13 +766,18 @@ declare_class!(
             });
         }
 
-        // Allows us to receive Ctrl-Tab and Ctrl-Esc.
+        // Allows us to receive Ctrl-Tab. AppKit uses it to move the focus and
+        // sends no `keyDown:` for it, but first offers it to the views as a key
+        // equivalent. Ctrl-Esc is delivered the same way: macOS 15 and 26 send
+        // `keyDown:` for it, earlier versions may not.
+        // `_wantsKeyDownForEvent:` has the same effect, but it is private, and
+        // the Mac App Store accepts public API only.
         // Note that this *doesn't* help with any missing Cmd inputs.
-        // https://github.com/chromium/chromium/blob/a86a8a6bcfa438fa3ac2eba6f02b3ad1f8e0756f/ui/views/cocoa/bridged_content_view.mm#L816
-        #[method(_wantsKeyDownForEvent:)]
-        fn wants_key_down_for_event(&self, _event: &NSEvent) -> bool {
-            trace_scope!("_wantsKeyDownForEvent:");
-            true
+        #[method(performKeyEquivalent:)]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            trace_scope!("performKeyEquivalent:");
+            let handled: bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
+            handled || self.receive_control_key(event)
         }
 
         #[method(acceptsFirstMouse:)]
@@ -841,6 +846,21 @@ impl WinitView {
 
     fn scale_factor(&self) -> f64 {
         self.window().backingScaleFactor() as f64
+    }
+
+    /// Deliver Ctrl-Tab and Ctrl-Esc as `keyDown:`, after the menu bar had
+    /// its turn. Whether the key is taken.
+    fn receive_control_key(&self, event: &NSEvent) -> bool {
+        let focused = self.window().firstResponder().is_some_and(|first| *first == ***self);
+        if !focused || !is_control_tab_or_escape(event) {
+            return false;
+        }
+        let mtm = MainThreadMarker::from(self);
+        let menu = unsafe { NSApplication::sharedApplication(mtm).mainMenu() };
+        if !menu.is_some_and(|menu| unsafe { menu.performKeyEquivalent(event) }) {
+            let _: () = unsafe { msg_send![self, keyDown: event] };
+        }
+        true
     }
 
     fn is_ime_enabled(&self) -> bool {
@@ -1084,6 +1104,19 @@ impl WinitView {
             position: view_point.to_physical(self.scale_factor()),
         });
     }
+}
+
+/// Whether AppKit may keep this key press for itself instead of sending
+/// `keyDown:`.
+fn is_control_tab_or_escape(event: &NSEvent) -> bool {
+    let modifiers = event_mods(event).state;
+    modifiers.control_key()
+        && !modifiers.super_key()
+        && unsafe { event.r#type() } == NSEventType::KeyDown
+        && matches!(
+            scancode_to_physicalkey(unsafe { event.keyCode() } as u32),
+            PhysicalKey::Code(KeyCode::Tab | KeyCode::Escape)
+        )
 }
 
 /// Get the mouse button from the NSEvent.
